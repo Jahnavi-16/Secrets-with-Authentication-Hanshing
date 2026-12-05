@@ -84,3 +84,29 @@ http://localhost:3000/auth/google/secrets
 ## Current scope
 
 This is an authentication learning project. Before production use, add secure cookie settings, CSRF protection, rate limiting, input validation, centralized error handling, database migrations, and automated authentication tests.
+
+
+## Database migration
+
+The initial schema is in [`db/schema.sql`](db/schema.sql) and the workflow is documented in [`db/README.md`](db/README.md). Apply it with `psql "$PG_DATABASE" -f db/schema.sql`; create demo users through `/register` so passwords are hashed by the application. Never commit password hashes, secrets, or production exports.
+
+## Security behavior
+
+- Sessions use HTTP-only, SameSite=Lax cookies; production cookies are Secure and empty sessions are not persisted.
+- Registration requires a valid email and an eight-character minimum password.
+- Login and registration are rate-limited in-process; production deployments should use a shared store such as Redis.
+- Secret submissions are trimmed, size-limited, and require an authenticated session.
+- Passport serializes only the user's email and reloads a minimal user record on each session.
+- Google OAuth uses `GOOGLE_CALLBACK_URL`; configure the exact hosted callback URL in Google Cloud Console.
+
+## Tests
+
+Run `npm test` for authentication security contract tests and `npm run check` for syntax validation. Add a database-backed integration suite before production deployment; the current tests intentionally avoid external credentials.
+
+## Safe deployment checklist
+
+1. Set all variables from [`.env.example`](.env.example) in the host secret manager.
+2. Apply `db/schema.sql` through a protected migration job.
+3. Set `NODE_ENV=production`, a strong `SESSION_SECRET`, and an HTTPS `GOOGLE_CALLBACK_URL`.
+4. Configure PostgreSQL TLS and a shared rate-limit store for multiple instances.
+5. Use a disposable demo account with no real secrets; do not publish seeded credentials.
