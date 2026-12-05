@@ -9,18 +9,44 @@ import session from "express-session";
 import env from "dotenv";
 
 const app = express();
-const port = 3000;
+const port = Number(process.env.PORT || 3000);
 const saltRounds = 10;
 env.config();
 
+if (!process.env.SESSION_SECRET) {
+  throw new Error("SESSION_SECRET must be configured");
+}
+
+const requestWindow = new Map();
+const rateLimit = (limit = 10, windowMs = 60_000) => (req, res, next) => {
+  const key = req.ip || "unknown";
+  const now = Date.now();
+  const current = requestWindow.get(key) || { count: 0, resetAt: now + windowMs };
+  if (now > current.resetAt) {
+    current.count = 0;
+    current.resetAt = now + windowMs;
+  }
+  current.count += 1;
+  requestWindow.set(key, current);
+  if (current.count > limit) return res.status(429).send("Too many requests. Try again later.");
+  next();
+};
+
+app.set("trust proxy", 1);
 app.use(
   session({
     secret: process.env.SESSION_SECRET,
     resave: false,
-    saveUninitialized: true,
+    saveUninitialized: false,
+    cookie: {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      maxAge: 1000 * 60 * 60 * 8,
+    },
   })
 );
-app.use(bodyParser.urlencoded({ extended: true }));
+app.use(bodyParser.urlencoded({ extended: true, limit: "10kb" }));
 app.use(express.static("public"));
 
 app.use(passport.initialize());
@@ -33,7 +59,7 @@ const db = new pg.Client({
   password: process.env.PG_PASSWORD,
   port: process.env.PG_PORT,
 });
-db.connect();
+db.connect().catch((error) => console.error("Database connection failed:", error.message));
 
 app.get("/", (req, res) => {
   res.render("home.ejs");
@@ -47,7 +73,7 @@ app.get("/register", (req, res) => {
   res.render("register.ejs");
 });
 
-app.get("/logout", (req, res) => {
+app.get("/logout", (req, res, next) => {
   req.logout(function (err) {
     if (err) {
       return next(err);
@@ -97,15 +123,20 @@ app.get(
 
 app.post(
   "/login",
+  rateLimit(10),
   passport.authenticate("local", {
     successRedirect: "/secrets",
     failureRedirect: "/login",
   })
 );
 
-app.post("/register", async (req, res) => {
+app.post("/register", rateLimit(5), async (req, res) => {
   const email = req.body.username;
   const password = req.body.password;
+
+  if (!/^\\S+@\\S+\\.\\S+$/.test(email || "") || typeof password !== "string" || password.length < 8) {
+    return res.status(400).send("Use a valid email and a password of at least 8 characters.");
+  }
 
   try {
     const checkResult = await db.query("SELECT * FROM users WHERE email = $1", [
@@ -113,26 +144,22 @@ app.post("/register", async (req, res) => {
     ]);
 
     if (checkResult.rows.length > 0) {
-      req.redirect("/login");
+      return res.redirect("/login");
     } else {
-      bcrypt.hash(password, saltRounds, async (err, hash) => {
-        if (err) {
-          console.error("Error hashing password:", err);
-        } else {
-          const result = await db.query(
-            "INSERT INTO users (email, password) VALUES ($1, $2) RETURNING *",
-            [email, hash]
-          );
-          const user = result.rows[0];
-          req.login(user, (err) => {
-            console.log("success");
-            res.redirect("/secrets");
-          });
-        }
+      const hash = await bcrypt.hash(password, saltRounds);
+      const result = await db.query(
+        "INSERT INTO users (email, password) VALUES ($1, $2) RETURNING *",
+        [email, hash]
+      );
+      const user = result.rows[0];
+      req.login(user, (loginError) => {
+        if (loginError) return res.status(500).send("Unable to start session.");
+        res.redirect("/secrets");
       });
     }
   } catch (err) {
-    console.log(err);
+    console.error("Registration failed:", err.message);
+    res.status(500).send("Unable to register right now.");
   }
 });
 
@@ -141,7 +168,8 @@ app.post("/register", async (req, res) => {
 app.post("/submit",async(req,res)=>{
   if(req.isAuthenticated()){
   const email = req.user.email;
-  const secret = req.body.secret;
+  const secret = typeof req.body.secret === "string" ? req.body.secret.trim() : "";
+  if (!secret || secret.length > 2000) return res.status(400).send("Secret must be between 1 and 2000 characters.");
   await db.query("update users set secret = $1 where email = $2",[secret , email]);
   res.redirect("/secrets");
   }else{
@@ -186,7 +214,7 @@ passport.use(
     {
       clientID: process.env.GOOGLE_CLIENT_ID,
       clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-      callbackURL: "http://localhost:3000/auth/google/secrets",
+      callbackURL: process.env.GOOGLE_CALLBACK_URL || "http://localhost:3000/auth/google/secrets",
       userProfileURL: "https://www.googleapis.com/oauth2/v3/userinfo",
     },
     async (accessToken, refreshToken, profile, cb) => {
@@ -211,13 +239,20 @@ passport.use(
   )
 );
 passport.serializeUser((user, cb) => {
-  cb(null, user);
+  cb(null, user.email);
 });
 
-passport.deserializeUser((user, cb) => {
-  cb(null, user);
+passport.deserializeUser(async (email, cb) => {
+  try {
+    const result = await db.query("SELECT email, secret FROM users WHERE email = $1", [email]);
+    cb(null, result.rows[0] || false);
+  } catch (error) {
+    cb(error);
+  }
 });
 
-app.listen(port, () => {
-  console.log(`Server running on port ${port}`);
-});
+if (process.env.NODE_ENV !== "test") {
+  app.listen(port, () => console.log(`Server running on port ${port}`));
+}
+
+export { app };
